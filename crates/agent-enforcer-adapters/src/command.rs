@@ -314,9 +314,8 @@ fn classify_into(
         }
         "agent-enforcer" | "enforcer" => classify_self(rest, acc),
         _ => {
-            // A plain program with path-looking arguments: treat it as an
-            // execution, not a write, unless it is a known file mutator.
-            acc.add("exec", format!("{prog} invocation"));
+            acc.add("exec.unknown", format!("{prog} invocation"));
+            acc.unclassified = true;
             for p in non_option_args(rest) {
                 if p.contains('/') && Path::new(p).exists() {
                     acc.add_path(to_repo_relative(p, cwd));
@@ -686,8 +685,8 @@ kind = "owner"
     fn opaque_command_is_unknown_not_allowed() {
         let p = policy();
         let c = classify(&argv("somebinary --do-things"), Path::new("."), &p).unwrap();
-        assert_eq!(c.operation, "exec");
-        assert!(!c.unclassified);
+        assert_eq!(c.operation, "exec.unknown");
+        assert!(c.unclassified);
     }
 
     #[test]
