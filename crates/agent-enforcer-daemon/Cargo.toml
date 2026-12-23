@@ -1,0 +1,25 @@
+[package]
+name = "agent-enforcer-daemon"
+description = "Independent enforcement daemon for agent-enforcer (Unix socket, peer credentials)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agent-enforcer-daemon"
+path = "src/main.rs"
+
+[dependencies]
+agent-enforcer-core.workspace = true
+agent-enforcer-audit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time.workspace = true
+fs2.workspace = true
+libc = "0.2"
