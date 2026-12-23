@@ -136,7 +136,6 @@ pub fn cmd_exec(
     Ok(code)
 }
 
-
 fn record_exec_result(state: &RepoState, decision: &Decision, code: i32) {
     let result = with_state_lock(&state.root, || -> Result<(), CliError> {
         let mut d = decision.clone();
