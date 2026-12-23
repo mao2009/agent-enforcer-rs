@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 agent-enforcer-core.workspace = true
+agent-enforcer-audit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -20,4 +21,5 @@ thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
 time.workspace = true
+fs2.workspace = true
 libc = "0.2"

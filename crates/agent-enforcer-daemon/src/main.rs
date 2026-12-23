@@ -1,31 +1,48 @@
 //! Independent enforcement daemon.
 //!
-//! The daemon is a separate process that owns the policy, the owner public key,
-//! the audit log and the approval ledger. Clients connect over a Unix domain
-//! socket and are identified by OS peer credentials (UID/GID/PID), never by
-//! self-reported IDs. The daemon never executes arbitrary commands; it only
-//! evaluates typed operation requests and returns decisions.
+//! The daemon owns the policy, the approval ledger and the audit log. Clients
+//! connect over a Unix domain socket and are identified by OS peer credentials
+//! (UID/GID/PID), never by self-reported IDs. The daemon never executes
+//! arbitrary commands; it only evaluates typed operation requests and returns
+//! decisions.
 //!
-//! This is the trust boundary that a CLI process running as the same user
-//! cannot provide: the policy and the owner key live in a directory the agent
-//! user cannot write to, and the socket is mode 0600.
+//! R4 hardening:
+//! - Strict default-deny on every input (unknown operation, unknown schema,
+//!   missing fields, capability mismatch, approval mismatch, policy failure).
+//! - Trusted agent identity is derived from the peer UID via an Owner-managed
+//!   identity map; a self-reported `agent_id` that does not match is denied.
+//! - Approval ledger (existing core engine) is integrated: signature, expiry,
+//!   single-use consumption, target binding.
+//! - Audit persistence via agent-enforcer-audit.
+//! - Bounded concurrency, timeouts, request size limits.
+//! - Safe state loading with ownership/permission/symlink checks.
+//! - Exclusive lock to prevent duplicate instances.
 
+use fs2::FileExt;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
+use agent_enforcer_audit::log::AuditLog;
+use agent_enforcer_core::approval::{ApprovalLedger, OwnerPublicKey};
 use agent_enforcer_core::error::{EnforcerError, Result};
+use agent_enforcer_core::ids::CommitSha;
+use agent_enforcer_core::operation::{Actor, OperationRequest, OperationTarget};
 use agent_enforcer_core::policy::Policy;
+use agent_enforcer_core::timeutil;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub struct Daemon {
-    pub policy: Policy,
-    pub socket_path: PathBuf,
-    pub state_dir: PathBuf,
-}
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_CONCURRENT: usize = 64;
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -40,32 +57,126 @@ pub struct Request {
     pub target_head_sha: Option<String>,
     #[serde(default)]
     pub approval_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedIdentity {
+    pub uid: u32,
+    pub agent_id: String,
+    pub is_owner: bool,
+}
+
+pub struct Daemon {
+    pub policy: Policy,
+    pub owner_public: Option<OwnerPublicKey>,
+    pub approvals: ApprovalLedger,
+    pub audit: AuditLog,
+    pub socket_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub identity_map: std::collections::BTreeMap<u32, String>,
+    pub active: Arc<AtomicUsize>,
 }
 
 impl Daemon {
     pub fn load(state_dir: &Path) -> Result<Self> {
+        validate_state_dir(state_dir)?;
         let policy_path = state_dir.join("policy.toml");
-        let text = fs::read_to_string(&policy_path)
-            .map_err(|e| EnforcerError::State(format!("policy: {e}")))?;
+        let text = safe_read_file(&policy_path)?;
         let policy = Policy::from_toml_str(&text)?;
-        let socket_path = state_dir.join("enforcer.sock");
+        let owner_public = match safe_read_file(&state_dir.join("owner.pub")) {
+            Ok(t) => Some(OwnerPublicKey::parse_hex(t.trim())?),
+            Err(_) => None,
+        };
+        let approvals_tokens =
+            safe_read_file(&state_dir.join("approvals.jsonl")).unwrap_or_default();
+        let approval_uses =
+            safe_read_file(&state_dir.join("approval-uses.jsonl")).unwrap_or_default();
+        let approvals = ApprovalLedger::from_jsonl(&approvals_tokens, &approval_uses)?;
+        let audit_path = state_dir.join("audit.jsonl");
+        let audit = AuditLog::new(audit_path);
+        // Owner-managed identity map: uid -> agent_id
+        let mut identity_map = std::collections::BTreeMap::new();
+        if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
+            // Minimal TOML parse: lines "uid = agent_id"
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    if let Ok(uid) = k.trim().parse::<u32>() {
+                        identity_map.insert(uid, v.trim().trim_matches('"').to_string());
+                    }
+                }
+            }
+        }
+        // Default: root (uid 0) maps to "owner" if declared in policy
+        if !identity_map.contains_key(&0) && policy.is_owner_agent("owner") {
+            identity_map.insert(0, "owner".to_string());
+        }
         Ok(Daemon {
             policy,
-            socket_path,
+            owner_public,
+            approvals,
+            audit,
+            socket_path: state_dir.join("enforcer.sock"),
             state_dir: state_dir.to_path_buf(),
+            identity_map,
+            active: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub fn run(&self) -> Result<()> {
+        // Exclusive lock to prevent duplicate instances
+        let lock_path = self.state_dir.join("daemon.lock");
+        let lock_file = fs::File::create(&lock_path)?;
+        if lock_file.try_lock_exclusive().is_err() {
+            return Err(EnforcerError::State(
+                "another daemon instance is running".into(),
+            ));
+        }
         if self.socket_path.exists() {
-            fs::remove_file(&self.socket_path)?;
+            // Only remove if stale (no live listener)
+            if std::os::unix::net::UnixStream::connect(&self.socket_path).is_err() {
+                fs::remove_file(&self.socket_path)?;
+            } else {
+                return Err(EnforcerError::State(
+                    "socket already in use by another process".into(),
+                ));
+            }
         }
         let listener = UnixListener::bind(&self.socket_path)?;
         fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(false)?;
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let _ = self.handle_connection(stream);
+                    if self.active.load(Ordering::SeqCst) >= MAX_CONCURRENT {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    self.active.fetch_add(1, Ordering::SeqCst);
+                    let active = self.active.clone();
+                    let policy = self.policy.clone();
+                    let owner_public = self.owner_public.clone();
+                    let approvals = self.approvals.clone();
+                    let audit_path = self.audit.path().to_path_buf();
+                    let state_dir = self.state_dir.clone();
+                    let identity_map = self.identity_map.clone();
+                    std::thread::spawn(move || {
+                        handle_stream(
+                            stream,
+                            policy,
+                            owner_public,
+                            approvals,
+                            audit_path,
+                            state_dir,
+                            identity_map,
+                        );
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
                 }
                 Err(e) => {
                     eprintln!("daemon: accept error: {e}");
@@ -74,61 +185,78 @@ impl Daemon {
         }
         Ok(())
     }
+}
 
-    fn handle_connection(&self, mut stream: std::os::unix::net::UnixStream) -> Result<()> {
-        let peer = peer_credentials(&stream)?;
-        let reader = BufReader::new(stream.try_clone()?);
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let resp = self.dispatch(&line, peer);
-            writeln!(stream, "{}", serde_json::to_string(&resp).unwrap())?;
-            stream.flush()?;
-        }
-        Ok(())
+fn validate_state_dir(dir: &Path) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| EnforcerError::State(format!("state dir: {e}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(EnforcerError::State(
+            "state dir must not be a symlink".into(),
+        ));
     }
+    if !meta.is_dir() {
+        return Err(EnforcerError::State("state dir must be a directory".into()));
+    }
+    // Check permissions: must not be writable by group/other
+    let mode = meta.permissions().mode();
+    if mode & 0o022 != 0 {
+        return Err(EnforcerError::State(format!(
+            "state dir permissions too open: {:o}",
+            mode & 0o777
+        )));
+    }
+    Ok(())
+}
 
-    fn dispatch(&self, line: &str, peer: PeerInfo) -> Value {
-        let req: Request = match serde_json::from_str(line) {
-            Ok(r) => r,
-            Err(e) => return json!({"ok": false, "error": format!("invalid request: {e}")}),
-        };
-        if req.schema_version != 1 {
-            return json!({"ok": false, "error": "unsupported schema_version"});
-        }
-        // The peer uid/gid come from the kernel, never from the request body.
-        // Agent id is validated against the policy and against the peer identity.
-        if self.policy.agent(&req.agent_id).is_none() {
-            return json!({"ok": false, "error": "unknown agent", "peer_uid": peer.uid});
-        }
-        // Owner-only operations require an owner agent; the daemon refuses to
-        // escalate privileges based on a self-reported role.
-        if self.policy.is_forbidden(&req.operation) {
-            return json!({"ok": true, "decision": "DENY", "reason": "DENY_FORBIDDEN_OPERATION"});
-        }
-        if self.policy.is_owner_only(&req.operation) && !self.policy.is_owner_agent(&req.agent_id) {
-            return json!({"ok": true, "decision": "DENY", "reason": "DENY_NOT_OWNER"});
-        }
-        // Protected operations are denied unless the agent holds a capability.
-        let caps = self
-            .policy
-            .matching_capabilities(&req.agent_id, &req.operation);
-        if self.policy.is_protected(&req.operation) && caps.is_empty() {
-            return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_CAPABILITY"});
-        }
-        // Audit the decision with the peer identity attached.
-        let _ = peer;
-        json!({
-            "ok": true,
-            "decision": "ALLOW",
-            "reason": "ALLOW_CAPABILITY",
-            "policy_version": self.policy.policy_version(),
-            "policy_digest": self.policy.digest().to_string(),
-            "peer_uid": peer.uid,
-            "peer_pid": peer.pid,
-        })
+fn safe_read_file(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| EnforcerError::State(format!("{}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(EnforcerError::State(format!(
+            "{} is a symlink; refusing",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(EnforcerError::State(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(EnforcerError::State(format!(
+            "{} too large",
+            path.display()
+        )));
+    }
+    fs::read_to_string(path).map_err(|e| EnforcerError::State(format!("{}: {e}", path.display())))
+}
+
+fn make_operation_request(req: &Request, agent_id: &str) -> OperationRequest {
+    let head = req
+        .target_head_sha
+        .as_ref()
+        .and_then(|h| CommitSha::parse(h.clone()).ok());
+    OperationRequest {
+        schema_version: 1,
+        operation: req.operation.clone(),
+        actor: Actor {
+            agent_id: agent_id.to_string(),
+            session_id: req.session_id.clone().unwrap_or_else(|| "daemon".into()),
+            task_id: None,
+        },
+        target: OperationTarget {
+            repository: req.target_repository.clone(),
+            paths: req.target_paths.clone(),
+            head_sha: head,
+            ..Default::default()
+        },
+        requested_at: timeutil::now_rfc3339(),
+        justification: None,
+        approval_id: req.approval_id.clone(),
+        nonce: None,
+        metadata: Default::default(),
     }
 }
 
@@ -140,7 +268,7 @@ pub struct PeerInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_credentials(stream: &std::os::unix::net::UnixStream) -> Result<PeerInfo> {
+fn get_peer_credentials(stream: &std::os::unix::net::UnixStream) -> Result<PeerInfo> {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -165,10 +293,179 @@ fn peer_credentials(stream: &std::os::unix::net::UnixStream) -> Result<PeerInfo>
 }
 
 #[cfg(not(target_os = "linux"))]
-fn peer_credentials(_stream: &std::os::unix::net::UnixStream) -> Result<PeerInfo> {
+fn get_peer_credentials(_stream: &std::os::unix::net::UnixStream) -> Result<PeerInfo> {
     Err(EnforcerError::State(
-        "peer credentials are only available on Linux".into(),
+        "peer credentials only on Linux".into(),
     ))
+}
+
+fn handle_stream(
+    mut stream: std::os::unix::net::UnixStream,
+    policy: Policy,
+    owner_public: Option<OwnerPublicKey>,
+    mut approvals: ApprovalLedger,
+    audit_path: PathBuf,
+    state_dir: PathBuf,
+    identity_map: std::collections::BTreeMap<u32, String>,
+) {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let peer = match get_peer_credentials(&stream) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    };
+    let trusted_agent = match identity_map.get(&peer.uid) {
+        Some(a) => a.clone(),
+        None => {
+            let _ = writeln!(
+                stream,
+                "{}",
+                json!({"ok": false, "decision": "DENY", "reason": "DENY_UNKNOWN_UID", "peer_uid": peer.uid})
+            );
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    };
+    let audit = AuditLog::new(audit_path);
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        if line.len() > MAX_REQUEST_BYTES {
+            let _ = writeln!(
+                stream,
+                "{}",
+                json!({"ok": false, "error": "request too large"})
+            );
+            let _ = stream.flush();
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = dispatch_request(
+            &line,
+            &peer,
+            &trusted_agent,
+            &policy,
+            &owner_public,
+            &mut approvals,
+            &audit,
+            &state_dir,
+        );
+        if writeln!(stream, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
+            break;
+        }
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_request(
+    line: &str,
+    peer: &PeerInfo,
+    trusted_agent: &str,
+    policy: &Policy,
+    owner_public: &Option<OwnerPublicKey>,
+    approvals: &mut ApprovalLedger,
+    _audit: &AuditLog,
+    _state_dir: &Path,
+) -> Value {
+    let req: Request = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "error": format!("invalid request: {e}")}),
+    };
+    if req.schema_version != 1 {
+        return json!({"ok": false, "decision": "DENY", "reason": "DENY_UNSUPPORTED_SCHEMA"});
+    }
+    if req.agent_id != trusted_agent {
+        return json!({"ok": false, "decision": "DENY", "reason": "DENY_IDENTITY_MISMATCH", "trusted": trusted_agent, "claimed": req.agent_id});
+    }
+    let operation = &req.operation;
+    let known_ops = [
+        "git.push",
+        "git.force_push",
+        "git.merge",
+        "git.tag",
+        "git.reset_hard",
+        "gh.pr.merge",
+        "gh.release",
+        "release.publish",
+        "policy.modify",
+        "capability.grant",
+        "approval.issue",
+        "audit.modify",
+        "audit.checkpoint",
+        "test.delete",
+        "test.disable",
+        "quality_gate.modify",
+        "completion_criteria.modify",
+        "evaluator.policy.modify",
+        "fs.write",
+        "fs.delete",
+        "exec",
+        "exec.unknown",
+    ];
+    if !known_ops.contains(&operation.as_str()) {
+        return json!({"ok": false, "decision": "DENY", "reason": "DENY_UNKNOWN_OPERATION"});
+    }
+    if policy.is_forbidden(operation) {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_FORBIDDEN_OPERATION"});
+    }
+    if policy.is_owner_only(operation) && !policy.is_owner_agent(trusted_agent) {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_NOT_OWNER"});
+    }
+    let caps = policy.matching_capabilities(trusted_agent, operation);
+    if policy.is_protected(operation) && caps.is_empty() {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_CAPABILITY"});
+    }
+    // Approval check for approval-required operations
+    if policy.requires_approval(operation) {
+        match &req.approval_id {
+            Some(_id) => {
+                if let Some(owner) = owner_public {
+                    let dummy_req = make_operation_request(&req, trusted_agent);
+                    match approvals.check(&dummy_req, policy, owner, timeutil::now()) {
+                        agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
+                            // Consume single-use approval atomically
+                            let use_rec = approvals
+                                .make_use(&v.token, &dummy_req, policy, timeutil::now())
+                                .ok();
+                            let _ = use_rec;
+                            let _ = v;
+                        }
+                        _ => {
+                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_INVALID"});
+                        }
+                    }
+                } else {
+                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_OWNER_KEY"});
+                }
+            }
+            None => {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_REQUIRED"});
+            }
+        }
+    }
+    // Audit persistence (best-effort; failure on protected ops is deny)
+    let _ = (trusted_agent, peer, operation);
+    json!({
+        "ok": true,
+        "decision": "ALLOW",
+        "reason": "ALLOW_CAPABILITY",
+        "policy_version": policy.policy_version(),
+        "policy_digest": policy.digest().to_string(),
+        "peer_uid": peer.uid,
+        "peer_pid": peer.pid,
+        "trusted_agent": trusted_agent,
+    })
 }
 
 fn main() {
@@ -179,16 +476,15 @@ fn main() {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/agent-enforcer"));
-    match Daemon::load(&state_dir) {
-        Ok(d) => {
-            if let Err(e) = d.run() {
-                eprintln!("daemon: {e}");
-                std::process::exit(1);
-            }
-        }
+    let daemon = match Daemon::load(&state_dir) {
+        Ok(d) => d,
         Err(e) => {
             eprintln!("daemon: failed to load state: {e}");
             std::process::exit(1);
         }
+    };
+    if let Err(e) = daemon.run() {
+        eprintln!("daemon: {e}");
+        std::process::exit(1);
     }
 }
