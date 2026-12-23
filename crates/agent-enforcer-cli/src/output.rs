@@ -21,6 +21,7 @@ pub const EXIT_ESCALATE: i32 = 13;
 pub const EXIT_INVESTIGATE: i32 = 14;
 /// Reserved for the process proxy: the child was not executed.
 pub const EXIT_COMMAND_BLOCKED: i32 = 126;
+#[allow(dead_code)]
 pub const EXIT_COMMAND_NOT_FOUND: i32 = 127;
 
 #[derive(Debug)]
