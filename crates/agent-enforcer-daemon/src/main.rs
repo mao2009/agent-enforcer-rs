@@ -434,12 +434,38 @@ fn dispatch_request(
                     let dummy_req = make_operation_request(&req, trusted_agent);
                     match approvals.check(&dummy_req, policy, owner, timeutil::now()) {
                         agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
-                            // Consume single-use approval atomically
-                            let use_rec = approvals
-                                .make_use(&v.token, &dummy_req, policy, timeutil::now())
-                                .ok();
-                            let _ = use_rec;
-                            let _ = v;
+                            // Consume single-use approval atomically.
+                            // Failure to consume or persist means DENY.
+                            match approvals.make_use(&v.token, &dummy_req, policy, timeutil::now())
+                            {
+                                Ok(u) => {
+                                    let uses_path = _state_dir.join("approval-uses.jsonl");
+                                    let persist_ok =
+                                        (|| -> std::result::Result<(), std::io::Error> {
+                                            use std::io::Write;
+                                            if let Some(parent) = uses_path.parent() {
+                                                std::fs::create_dir_all(parent)?;
+                                            }
+                                            let mut line = serde_json::to_vec(&u).map_err(|e| {
+                                                std::io::Error::other(e)
+                                            })?;
+                                            line.push(b'\n');
+                                            let mut f = std::fs::OpenOptions::new()
+                                                .create(true)
+                                                .append(true)
+                                                .open(&uses_path)?;
+                                            f.write_all(&line)?;
+                                            f.sync_all()?;
+                                            Ok(())
+                                        })();
+                                    if persist_ok.is_err() {
+                                        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_PERSIST_FAILED"});
+                                    }
+                                }
+                                Err(_) => {
+                                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_CONSUME_FAILED"});
+                                }
+                            }
                         }
                         _ => {
                             return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_INVALID"});
