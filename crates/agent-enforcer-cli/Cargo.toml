@@ -1,0 +1,30 @@
+[package]
+name = "agent-enforcer-cli"
+description = "CLI and MCP server for agent-enforcer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agent-enforcer"
+path = "src/main.rs"
+
+[dependencies]
+agent-enforcer-core.workspace = true
+agent-enforcer-audit.workspace = true
+agent-enforcer-adapters.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time.workspace = true
+fs2.workspace = true
+ed25519-dalek.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

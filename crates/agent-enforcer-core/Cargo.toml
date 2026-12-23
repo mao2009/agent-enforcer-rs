@@ -1,0 +1,23 @@
+[package]
+name = "agent-enforcer-core"
+description = "Deterministic policy, capability and decision engine for agent-enforcer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+globset.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
