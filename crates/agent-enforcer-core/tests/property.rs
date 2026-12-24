@@ -203,6 +203,7 @@ max_ttl_seconds = 86400
         x in any::<i64>(),
         y in any::<i64>(),
     ) {
+        prop_assume!(a != b);
         let v1 = serde_json::json!({a.clone(): x, b.clone(): y});
         let v2 = serde_json::json!({b: y, a: x});
         prop_assert_eq!(canonical_digest(&v1), canonical_digest(&v2));
