@@ -30,6 +30,23 @@ pub struct EngineContext<'a> {
     pub now: OffsetDateTime,
 }
 
+/// Whether an operation name is recognized by this policy or the built-in
+/// engine lists. Recognition means: it appears in a trust list, it matches
+/// some capability grant (for any agent), or it is a completion operation.
+/// Unrecognized names (including aliases such as `merge` or `push_main`
+/// that evade the protected list) are treated as unknown operations.
+fn operation_recognized(policy: &Policy, op: &str) -> bool {
+    policy.is_protected(op)
+        || policy.is_owner_only(op)
+        || policy.requires_approval(op)
+        || policy.is_forbidden(op)
+        || COMPLETION_OPERATIONS.contains(&op)
+        || policy
+            .capabilities
+            .iter()
+            .any(|c| c.matches_operation(op))
+}
+
 /// Operations whose authorization must consider the evaluator gate.
 pub const COMPLETION_OPERATIONS: &[&str] = &[
     "task.complete",
@@ -276,6 +293,17 @@ pub fn decide(ctx: &EngineContext<'_>, request: &OperationRequest) -> Result<Dec
                     format!(
                         "protected operation {:?} is denied by default: agent {:?} has no matching capability",
                         request.operation, request.actor.agent_id
+                    ),
+                )
+                .build(request, policy));
+            }
+            if policy.trust.deny_by_default && !operation_recognized(policy, &request.operation) {
+                return Ok(Builder::new(
+                    DecisionKind::Deny,
+                    "DENY_UNKNOWN_OPERATION",
+                    format!(
+                        "operation {:?} is not recognized by the policy or engine (fail-closed for unknown operation names, including aliases that evade the protected list)",
+                        request.operation
                     ),
                 )
                 .build(request, policy));
@@ -680,7 +708,7 @@ kind = "worker"
 [[capabilities]]
 id = "worker-pr"
 agent = "worker"
-operations = ["git.push"]
+operations = ["git.push", "fs.write"]
 "#,
         )
         .unwrap()
@@ -764,6 +792,47 @@ forbidden_operations = ["repo.delete"]
         .unwrap();
         assert_eq!(d.outcome, DecisionKind::Deny);
         assert_eq!(d.reason_code, "DENY_NO_CAPABILITY");
+    }
+
+    #[test]
+    fn unknown_operation_aliases_are_denied_fail_closed() {
+        // ENF-R3 P0 (reproduced in RePlay3DO R3/R4): alias names such as
+        // `merge`/`push_main` evaded the protected list and were allowed.
+        let p = policy();
+        let approvals = ApprovalLedger::default();
+        for op in ["merge", "push_main", "unknown_op_xyz"] {
+            let d = decide(&ctx(&p, &approvals, &[]), &req(&p, op, "worker", None)).unwrap();
+            assert_eq!(d.outcome, DecisionKind::Deny, "{op}");
+            assert_eq!(d.reason_code, "DENY_UNKNOWN_OPERATION", "{op}");
+        }
+    }
+
+    #[test]
+    fn unknown_operation_allowed_only_when_deny_by_default_disabled() {
+        let mut toml = String::from(
+            r#"
+schema_version = 1
+[enforcer]
+name = "e"
+version = "1"
+[agents.owner]
+kind = "owner"
+[agents.worker]
+kind = "worker"
+[trust]
+deny_by_default = false
+"#,
+        );
+        let p = Policy::from_toml_str(&toml).unwrap();
+        toml.clear();
+        let approvals = ApprovalLedger::default();
+        let d = decide(
+            &ctx(&p, &approvals, &[]),
+            &req(&p, "custom.op", "worker", None),
+        )
+        .unwrap();
+        assert_eq!(d.outcome, DecisionKind::Allow);
+        assert_eq!(d.reason_code, "ALLOW_NOT_PROTECTED");
     }
 
     #[test]
