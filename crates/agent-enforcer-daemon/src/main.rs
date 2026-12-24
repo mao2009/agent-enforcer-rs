@@ -46,6 +46,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     pub schema_version: u32,
     pub agent_id: String,
@@ -104,11 +105,17 @@ impl Daemon {
                 if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
                     continue;
                 }
-                if let Some((k, v)) = line.split_once('=') {
-                    if let Ok(uid) = k.trim().parse::<u32>() {
-                        identity_map.insert(uid, v.trim().trim_matches('"').to_string());
-                    }
+                let (k, v) = line.split_once('=').ok_or_else(|| {
+                    EnforcerError::State(format!("invalid identity line: {line}"))
+                })?;
+                let uid: u32 = k.trim().parse().map_err(|_| {
+                    EnforcerError::State(format!("invalid uid in identity line: {line}"))
+                })?;
+                let agent = v.trim().trim_matches('"').to_string();
+                if agent.is_empty() {
+                    return Err(EnforcerError::State(format!("empty agent in identity line: {line}")));
                 }
+                identity_map.insert(uid, agent);
             }
         }
         // Default: root (uid 0) maps to "owner" if declared in policy
