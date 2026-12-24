@@ -90,10 +90,8 @@ impl Daemon {
             Ok(t) => Some(OwnerPublicKey::parse_hex(t.trim())?),
             Err(_) => None,
         };
-        let approvals_tokens =
-            safe_read_file(&state_dir.join("approvals.jsonl")).unwrap_or_default();
-        let approval_uses =
-            safe_read_file(&state_dir.join("approval-uses.jsonl")).unwrap_or_default();
+        let approvals_tokens = safe_read_file(&state_dir.join("approvals.jsonl"))?;
+        let approval_uses = safe_read_file(&state_dir.join("approval-uses.jsonl"))?;
         let approvals = Arc::new(Mutex::new(ApprovalLedger::from_jsonl(&approvals_tokens, &approval_uses)?));
         let audit_path = state_dir.join("audit.jsonl");
         let audit = AuditLog::new(audit_path);
