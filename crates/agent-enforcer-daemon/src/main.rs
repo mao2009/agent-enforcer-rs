@@ -30,6 +30,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use agent_enforcer_daemon::executor::{TrustedExecutor, TrustedOperation};
+
+use agent_enforcer_daemon::identity::IdentityMap;
+
 use agent_enforcer_audit::log::AuditLog;
 use agent_enforcer_core::approval::{ApprovalLedger, OwnerPublicKey};
 use agent_enforcer_core::error::{EnforcerError, Result};
@@ -56,6 +60,8 @@ pub struct Request {
     #[serde(default)]
     pub target_paths: Vec<String>,
     #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
     pub target_head_sha: Option<String>,
     #[serde(default)]
     pub approval_id: Option<String>,
@@ -78,7 +84,7 @@ pub struct Daemon {
     pub lock_file: Option<fs::File>,
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
-    pub identity_map: std::collections::BTreeMap<u32, String>,
+    pub identity_map: IdentityMap,
     pub active: Arc<AtomicUsize>,
 }
 
@@ -115,31 +121,12 @@ impl Daemon {
         let audit_path = state_dir.join("audit.jsonl");
         let audit = AuditLog::new(audit_path);
         // Owner-managed identity map: uid -> agent_id
-        let mut identity_map = std::collections::BTreeMap::new();
+        let mut identity_map = IdentityMap::new();
         if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
-            // Minimal TOML parse: lines "uid = agent_id"
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                    continue;
-                }
-                let (k, v) = line.split_once('=').ok_or_else(|| {
-                    EnforcerError::State(format!("invalid identity line: {line}"))
-                })?;
-                let uid: u32 = k.trim().parse().map_err(|_| {
-                    EnforcerError::State(format!("invalid uid in identity line: {line}"))
-                })?;
-                let agent = v.trim().trim_matches('"').to_string();
-                if agent.is_empty() {
-                    return Err(EnforcerError::State(format!(
-                        "empty agent in identity line: {line}"
-                    )));
-                }
-                identity_map.insert(uid, agent);
-            }
+            identity_map = IdentityMap::from_toml(&text).map_err(EnforcerError::State)?;
         }
         // Default: root (uid 0) maps to "owner" if declared in policy
-        if !identity_map.contains_key(&0) && policy.is_owner_agent("owner") {
+        if !identity_map.contains(&0) && policy.is_owner_agent("owner") {
             identity_map.insert(0, "owner".to_string());
         }
         Ok(Daemon {
@@ -330,7 +317,7 @@ fn handle_stream(
     approvals: Arc<Mutex<ApprovalLedger>>,
     audit_path: PathBuf,
     state_dir: PathBuf,
-    identity_map: std::collections::BTreeMap<u32, String>,
+    identity_map: IdentityMap,
 ) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -565,8 +552,40 @@ fn dispatch_request(
     if audit_ok.is_err() && policy.is_protected(operation) {
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_AUDIT_PERSIST_FAILED"});
     }
-    let _ = (trusted_agent, peer, operation);
-    json!({
+    // Trusted typed executor: actually perform supported protected mutations.
+    // Unsupported protected operations remain authorization-only and are not
+    // silently executed.
+    let exec_result = match operation.as_str() {
+        "fs.write" => {
+            let content = match &req.content {
+                Some(c) => c.as_bytes().to_vec(),
+                None => {
+                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_CONTENT"});
+                }
+            };
+            let target_rel = req.target_paths.first().cloned().unwrap_or_default();
+            if target_rel.is_empty() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
+            }
+            let ex = TrustedExecutor::new(_state_dir.to_path_buf());
+            Some(ex.execute(&TrustedOperation::FsWrite {
+                relative_path: target_rel,
+                content,
+            }))
+        }
+        "fs.delete" => {
+            let target_rel = req.target_paths.first().cloned().unwrap_or_default();
+            if target_rel.is_empty() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
+            }
+            let ex = TrustedExecutor::new(_state_dir.to_path_buf());
+            Some(ex.execute(&TrustedOperation::FsDelete {
+                relative_path: target_rel,
+            }))
+        }
+        _ => None,
+    };
+    let mut resp = json!({
         "ok": true,
         "decision": "ALLOW",
         "reason": "ALLOW_CAPABILITY",
@@ -575,7 +594,11 @@ fn dispatch_request(
         "peer_uid": peer.uid,
         "peer_pid": peer.pid,
         "trusted_agent": trusted_agent,
-    })
+    });
+    if let Some(r) = exec_result {
+        resp["execution"] = serde_json::to_value(r).unwrap();
+    }
+    resp
 }
 
 fn main() {
