@@ -110,40 +110,39 @@ impl Daemon {
         // Owner-managed identity map: uid -> agent_id
         let mut identity_map = std::collections::BTreeMap::new();
         let mut seen_uids = std::collections::BTreeSet::new();
-        if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                    continue;
-                }
-                let (k, v) = line.split_once('=').ok_or_else(|| {
-                    EnforcerError::State(format!("invalid identity line: {line}"))
-                })?;
-                let uid: u32 = k.trim().parse().map_err(|_| {
-                    EnforcerError::State(format!("invalid uid in identity line: {line}"))
-                })?;
-                let agent = v.trim().trim_matches('"').to_string();
-                if agent.is_empty() {
-                    return Err(EnforcerError::State(format!(
-                        "empty agent in identity line: {line}"
-                    )));
-                }
-                if !policy.agents.contains_key(&agent) {
-                    return Err(EnforcerError::State(format!(
-                        "unknown agent in identity map: {agent}"
-                    )));
-                }
-                if !seen_uids.insert(uid) {
-                    return Err(EnforcerError::State(format!(
-                        "duplicate uid in identity map: {uid}"
-                    )));
-                }
-                identity_map.insert(uid, agent);
-            }
+        let id_path = state_dir.join("identities.toml");
+        if !id_path.exists() {
+            return Err(EnforcerError::State("identity map missing".into()));
         }
-        // Default: root (uid 0) maps to "owner" if declared in policy
-        if !identity_map.contains_key(&0) && policy.is_owner_agent("owner") {
-            identity_map.insert(0, "owner".to_string());
+        let text = safe_read_file(&id_path)?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| EnforcerError::State(format!("invalid identity line: {line}")))?;
+            let uid: u32 = k.trim().parse().map_err(|_| {
+                EnforcerError::State(format!("invalid uid in identity line: {line}"))
+            })?;
+            let agent = v.trim().trim_matches('"').to_string();
+            if agent.is_empty() {
+                return Err(EnforcerError::State(format!(
+                    "empty agent in identity line: {line}"
+                )));
+            }
+            if !policy.agents.contains_key(&agent) {
+                return Err(EnforcerError::State(format!(
+                    "unknown agent in identity map: {agent}"
+                )));
+            }
+            if !seen_uids.insert(uid) {
+                return Err(EnforcerError::State(format!(
+                    "duplicate uid in identity map: {uid}"
+                )));
+            }
+            identity_map.insert(uid, agent);
         }
         Ok(Daemon {
             policy,
@@ -479,7 +478,12 @@ fn dispatch_request(
     }
 
     let now = timeutil::now();
-    let approvals_guard = approvals.lock().unwrap_or_else(|e| e.into_inner());
+    let approvals_guard = match approvals.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_LEDGER_POISONED"});
+        }
+    };
     let approvals_ledger = approvals_guard.clone();
     drop(approvals_guard);
 
@@ -515,9 +519,18 @@ fn dispatch_request(
         && policy.requires_approval(&operation)
     {
         if let Some(id) = req.approval_id.as_deref() {
-            let mut ledger = approvals.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ledger = match approvals.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    // skip consumption
+                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_LEDGER_POISONED"});
+                }
+            };
+            let Some(owner) = owner_public.as_ref() else {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_OWNER_KEY"});
+            };
             // Re-check and consume atomically.
-            match ledger.check(&op_req, policy, owner_public.as_ref().unwrap(), now) {
+            match ledger.check(&op_req, policy, owner, now) {
                 agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
                     match ledger.make_use(&v.token, &op_req, policy, now) {
                         Ok(u) => {
@@ -597,7 +610,7 @@ fn deny_decision(
     policy: &Policy,
     code: &str,
 ) -> agent_enforcer_core::decision::Decision {
-    agent_enforcer_core::decision::Decision {
+    let mut d = agent_enforcer_core::decision::Decision {
         schema_version: agent_enforcer_core::decision::DECISION_SCHEMA_VERSION,
         decision_id: String::new(),
         operation: req.clone(),
@@ -616,7 +629,9 @@ fn deny_decision(
         exemption_ids: vec![],
         advisory_only: !policy.trust.deny_by_default,
         enforcement: agent_enforcer_core::decision::EnforcementRecord::not_attempted(),
-    }
+    };
+    d.compute_id();
+    d
 }
 
 fn main() {
