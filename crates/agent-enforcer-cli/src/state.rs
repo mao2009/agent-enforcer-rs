@@ -284,11 +284,24 @@ pub fn append_json_line(path: &Path, value: &impl serde::Serialize) -> Result<()
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(EnforcerError::State(format!(
+                "{} is a symlink; refusing",
+                path.display()
+            )));
+        }
+    }
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     use std::io::Write;
     f.write_all(&line)?;
     f.sync_all()?;
+    if let Some(parent) = path.parent() {
+        if let Ok(df) = File::open(parent) {
+            let _ = df.sync_all();
+        }
+    }
     Ok(())
 }

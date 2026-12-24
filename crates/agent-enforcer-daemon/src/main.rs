@@ -75,6 +75,7 @@ pub struct Daemon {
     pub owner_public: Option<OwnerPublicKey>,
     pub approvals: Arc<Mutex<ApprovalLedger>>,
     pub audit: AuditLog,
+    pub lock_file: Option<fs::File>,
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
     pub identity_map: std::collections::BTreeMap<u32, String>,
@@ -84,6 +85,12 @@ pub struct Daemon {
 impl Daemon {
     pub fn load(state_dir: &Path) -> Result<Self> {
         validate_state_dir(state_dir)?;
+        // Acquire exclusive lock before reading any state.
+        let lock_path = state_dir.join("daemon.lock");
+        let lock_file = fs::File::create(&lock_path)?;
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|_| EnforcerError::State("another daemon instance is running".into()))?;
         let policy_path = state_dir.join("policy.toml");
         let text = safe_read_file(&policy_path)?;
         let policy = Policy::from_toml_str(&text)?;
@@ -140,6 +147,7 @@ impl Daemon {
             owner_public,
             approvals,
             audit,
+            lock_file: Some(lock_file),
             socket_path: state_dir.join("enforcer.sock"),
             state_dir: state_dir.to_path_buf(),
             identity_map,
@@ -148,14 +156,6 @@ impl Daemon {
     }
 
     pub fn run(&self) -> Result<()> {
-        // Exclusive lock to prevent duplicate instances
-        let lock_path = self.state_dir.join("daemon.lock");
-        let lock_file = fs::File::create(&lock_path)?;
-        if lock_file.try_lock_exclusive().is_err() {
-            return Err(EnforcerError::State(
-                "another daemon instance is running".into(),
-            ));
-        }
         if self.socket_path.exists() {
             // Only remove if stale (no live listener)
             if std::os::unix::net::UnixStream::connect(&self.socket_path).is_err() {
@@ -464,14 +464,32 @@ fn dispatch_request(
                             return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET", "detail": e.to_string()});
                         }
                     };
-                    let mut ledger = approvals.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ledger = match approvals.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_MUTEX_POISONED"});
+                        }
+                    };
+                    let uses_path = _state_dir.join("approval-uses.jsonl");
+                    let revs_path = _state_dir.join("approval-revocations.jsonl");
+                    if let Ok(text) = safe_read_file(&uses_path) {
+                        ledger.replace_uses(&text);
+                    } else if uses_path.exists() {
+                        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+                    }
+                    if let Ok(text) = safe_read_file(&revs_path) {
+                        if let Err(e) = ledger.replace_revocations(&text) {
+                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED", "detail": e.to_string()});
+                        }
+                    } else if revs_path.exists() {
+                        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+                    }
                     match ledger.check(&dummy_req, policy, owner, timeutil::now()) {
                         agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
                             // Consume single-use approval atomically.
                             // Failure to consume or persist means DENY.
                             match ledger.make_use(&v.token, &dummy_req, policy, timeutil::now()) {
                                 Ok(u) => {
-                                    let uses_path = _state_dir.join("approval-uses.jsonl");
                                     let persist_ok =
                                         (|| -> std::result::Result<(), std::io::Error> {
                                             use std::io::Write;
@@ -487,6 +505,11 @@ fn dispatch_request(
                                                 .open(&uses_path)?;
                                             f.write_all(&line)?;
                                             f.sync_all()?;
+                                            if let Some(parent) = uses_path.parent() {
+                                                if let Ok(df) = std::fs::File::open(parent) {
+                                                    let _ = df.sync_all();
+                                                }
+                                            }
                                             Ok(())
                                         })();
                                     if persist_ok.is_err() {
