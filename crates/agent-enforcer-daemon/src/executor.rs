@@ -17,6 +17,7 @@
 //!   be an explicit operation), so unauthorized side effects cannot occur.
 
 use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 
@@ -113,7 +114,7 @@ impl TrustedExecutor {
     }
 
     fn open_root(&self) -> Result<RawFd, String> {
-        let c = CString::new(self.root.to_string_lossy().as_bytes())
+        let c = CString::new(self.root.as_os_str().as_bytes())
             .map_err(|_| "invalid root path".to_string())?;
         let fd = unsafe {
             libc::open(
@@ -127,7 +128,10 @@ impl TrustedExecutor {
                 std::io::Error::last_os_error()
             ));
         }
-        self.verify_root(fd)?;
+        if let Err(e) = self.verify_root(fd) {
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
         Ok(fd)
     }
 
@@ -208,8 +212,24 @@ impl TrustedExecutor {
         // Verify any existing target is a regular file (not symlink/dir).
         let cb = CString::new(base.as_bytes()).unwrap();
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let has_existing =
-            unsafe { libc::fstatat(pdfd, cb.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0;
+        let rc = unsafe { libc::fstatat(pdfd, cb.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        let has_existing = if rc == 0 {
+            true
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                false
+            } else {
+                unsafe { libc::close(pdfd) };
+                return ExecutionResult {
+                    ok: false,
+                    uncertain: false,
+                    state: ExecutionState::Failed,
+                    operation: "fs.write".into(),
+                    detail: format!("fstatat failed: {err}"),
+                };
+            }
+        };
         if has_existing && (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             unsafe { libc::close(pdfd) };
             return ExecutionResult {
@@ -221,17 +241,53 @@ impl TrustedExecutor {
             };
         }
 
-        // Create temp file with O_EXCL.
-        let tmp_name = format!(".enforcer-tmp-{}", unsafe { libc::getpid() });
-        let ct = CString::new(tmp_name.as_bytes()).unwrap();
-        let tfd = unsafe {
-            libc::openat(
-                pdfd,
-                ct.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
+        // Create a unique temp file with O_EXCL, retrying on name collision.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tfd = -1;
+        let mut tmp_name = String::new();
+        for _ in 0..16 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tmp_name = format!(
+                ".enforcer-tmp-{}-{}-{}",
+                unsafe { libc::getpid() },
+                n,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let ct = match CString::new(tmp_name.as_bytes()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let fd = unsafe {
+                libc::openat(
+                    pdfd,
+                    ct.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd >= 0 {
+                tfd = fd;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                unsafe { libc::close(pdfd) };
+                return ExecutionResult {
+                    ok: false,
+                    uncertain: false,
+                    state: ExecutionState::Failed,
+                    operation: "fs.write".into(),
+                    detail: format!("create temp failed: {err}"),
+                };
+            }
+        }
         if tfd < 0 {
             unsafe { libc::close(pdfd) };
             return ExecutionResult {
@@ -239,9 +295,11 @@ impl TrustedExecutor {
                 uncertain: false,
                 state: ExecutionState::Failed,
                 operation: "fs.write".into(),
-                detail: format!("create temp failed: {}", std::io::Error::last_os_error()),
+                detail: "create temp failed: exhausted name attempts".into(),
             };
         }
+        // `tmp_name` is in scope for cleanup; keep ct derived later.
+        let ct = CString::new(tmp_name.as_bytes()).unwrap();
 
         // Write all content.
         let mut written = 0usize;
@@ -352,11 +410,11 @@ impl TrustedExecutor {
         let cb = CString::new(base.as_bytes()).unwrap();
         // Ensure target is a regular file (not dir) using lstat via fstatat.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(pdfd, cb.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        let rc = unsafe { libc::fstatat(pdfd, cb.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 {
             let e = std::io::Error::last_os_error();
-            unsafe { libc::close(pdfd) };
-            // NotFound is a successful no-op? Treat as already absent.
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                unsafe { libc::close(pdfd) };
                 return ExecutionResult {
                     ok: true,
                     uncertain: false,
@@ -365,6 +423,7 @@ impl TrustedExecutor {
                     detail: "target already absent".into(),
                 };
             }
+            unsafe { libc::close(pdfd) };
             return ExecutionResult {
                 ok: false,
                 uncertain: false,
