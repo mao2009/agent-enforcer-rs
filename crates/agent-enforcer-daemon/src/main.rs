@@ -480,7 +480,33 @@ fn dispatch_request(
             }
         }
     }
-    // Audit persistence (best-effort; failure on protected ops is deny)
+    // Audit persistence: failure on protected ops means DENY.
+    let audit_ok = (|| -> std::result::Result<(), std::io::Error> {
+        use std::io::Write;
+        let audit_path = _audit.path();
+        if let Some(parent) = audit_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let entry = json!({
+            "event_id": format!("daemon:{}", agent_enforcer_core::canonical::sha256_hex(format!("{}:{}", trusted_agent, timeutil::now_rfc3339()).as_bytes())),
+            "agent": trusted_agent,
+            "peer_uid": peer.uid,
+            "peer_pid": peer.pid,
+            "operation": operation,
+            "decision": "ALLOW",
+            "policy_digest": policy.digest().to_string(),
+            "timestamp": timeutil::now_rfc3339(),
+        });
+        let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(audit_path)?;
+        f.write_all(&line)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if audit_ok.is_err() && policy.is_protected(operation) {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_AUDIT_PERSIST_FAILED"});
+    }
     let _ = (trusted_agent, peer, operation);
     json!({
         "ok": true,
