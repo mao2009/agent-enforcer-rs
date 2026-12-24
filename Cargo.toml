@@ -4,6 +4,7 @@ members = [
     "crates/agent-enforcer-audit",
     "crates/agent-enforcer-adapters",
     "crates/agent-enforcer-cli",
+    "crates/agent-enforcer-daemon",
 ]
 resolver = "2"
 
@@ -32,3 +33,4 @@ proptest = "1"
 agent-enforcer-core = { path = "crates/agent-enforcer-core", version = "0.1.0" }
 agent-enforcer-audit = { path = "crates/agent-enforcer-audit", version = "0.1.0" }
 agent-enforcer-adapters = { path = "crates/agent-enforcer-adapters", version = "0.1.0" }
+

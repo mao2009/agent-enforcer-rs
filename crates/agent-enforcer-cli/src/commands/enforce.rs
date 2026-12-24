@@ -20,7 +20,7 @@ use crate::commands::{
     append_decision_audit, authorize_findings, decide_with_state, load_state, make_request,
     monitoring_facts, print_decision,
 };
-use crate::output::{CliError, EXIT_COMMAND_BLOCKED, EXIT_COMMAND_NOT_FOUND, EXIT_OK};
+use crate::output::{CliError, EXIT_COMMAND_BLOCKED, EXIT_OK};
 use crate::state::{with_state_lock, RepoState};
 
 pub fn cmd_exec(
@@ -116,25 +116,25 @@ pub fn cmd_exec(
 
     let status = Command::new(&args.command[0])
         .args(&args.command[1..])
+        .current_dir(&state.root)
         .status();
     let code = match status {
-        Ok(s) => s.code().unwrap_or(EXIT_GENERAL_FALLBACK),
+        Ok(s) => s.code().unwrap_or(1),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("agent-enforcer: command not found: {}", args.command[0]);
-            EXIT_COMMAND_NOT_FOUND
+            127
         }
         Err(e) => {
             eprintln!("agent-enforcer: cannot execute command: {e}");
-            EXIT_COMMAND_NOT_FOUND
+            127
         }
     };
+
     // Record the actual result. Best effort: the child has already run, so a
     // failure here is reported but cannot undo it.
     record_exec_result(&state, &decision, code);
     Ok(code)
 }
-
-const EXIT_GENERAL_FALLBACK: i32 = 1;
 
 fn record_exec_result(state: &RepoState, decision: &Decision, code: i32) {
     let result = with_state_lock(&state.root, || -> Result<(), CliError> {
@@ -255,7 +255,14 @@ pub fn cmd_hook(
             // staged test deletion or gate relaxation is blocked before the
             // commit exists, unless an owner exemption covers it.
             let changes = if args.name == "pre-commit" {
-                agent_enforcer_adapters::git::staged_changes(&root).ok()
+                match agent_enforcer_adapters::git::staged_changes(&root) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        return Err(CliError::general(format!(
+                            "cannot inspect staged changes: {e}"
+                        )))
+                    }
+                }
             } else {
                 None
             };
