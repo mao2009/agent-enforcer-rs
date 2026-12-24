@@ -400,6 +400,58 @@ impl ApprovalLedger {
         self.uses.push(use_rec);
     }
 
+    pub fn replace_uses(&mut self, uses: &str) {
+        self.uses.clear();
+        self.invalid_uses.clear();
+        for (line_no, line) in uses.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let use_rec: ApprovalUse = match serde_json::from_str(line) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.invalid_uses.push(format!("line {}: {e}", line_no + 1));
+                    continue;
+                }
+            };
+            if let Err(e) = use_rec.validate_shape() {
+                self.invalid_uses.push(format!("line {}: {e}", line_no + 1));
+                continue;
+            }
+            self.uses.push(use_rec);
+        }
+    }
+
+    pub fn replace_revocations(&mut self, revocations: &str) -> Result<()> {
+        // Preserve tokens; replace revocations map.
+        self.revocations.clear();
+        for (line_no, line) in revocations.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rev: ApprovalRevocation = serde_json::from_str(line).map_err(|e| {
+                EnforcerError::ApprovalInvalid(format!(
+                    "approval revocations line {}: {e}",
+                    line_no + 1
+                ))
+            })?;
+            rev.validate_shape()?;
+            match self.revocations.get(&rev.approval_id) {
+                None => {
+                    self.revocations.insert(rev.approval_id.clone(), rev);
+                }
+                Some(existing) if existing == &rev => {}
+                Some(_) => {
+                    return Err(EnforcerError::ApprovalInvalid(format!(
+                        "conflicting revocations for approval {:?}",
+                        rev.approval_id
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(
         &self,
         request: &OperationRequest,
