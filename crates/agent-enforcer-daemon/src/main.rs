@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use agent_enforcer_daemon::executor::{TrustedExecutor, TrustedOperation};
+
 use agent_enforcer_daemon::identity::IdentityMap;
 
 use agent_enforcer_audit::log::AuditLog;
@@ -57,6 +59,8 @@ pub struct Request {
     pub target_repository: Option<String>,
     #[serde(default)]
     pub target_paths: Vec<String>,
+    #[serde(default)]
+    pub content: Option<String>,
     #[serde(default)]
     pub target_head_sha: Option<String>,
     #[serde(default)]
@@ -525,8 +529,40 @@ fn dispatch_request(
     if audit_ok.is_err() && policy.is_protected(operation) {
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_AUDIT_PERSIST_FAILED"});
     }
-    let _ = (trusted_agent, peer, operation);
-    json!({
+    // Trusted typed executor: actually perform supported protected mutations.
+    // Unsupported protected operations remain authorization-only and are not
+    // silently executed.
+    let exec_result = match operation.as_str() {
+        "fs.write" => {
+            let content = match &req.content {
+                Some(c) => c.as_bytes().to_vec(),
+                None => {
+                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_CONTENT"});
+                }
+            };
+            let target_rel = req.target_paths.first().cloned().unwrap_or_default();
+            if target_rel.is_empty() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
+            }
+            let ex = TrustedExecutor::new(_state_dir.to_path_buf());
+            Some(ex.execute(&TrustedOperation::FsWrite {
+                relative_path: target_rel,
+                content,
+            }))
+        }
+        "fs.delete" => {
+            let target_rel = req.target_paths.first().cloned().unwrap_or_default();
+            if target_rel.is_empty() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
+            }
+            let ex = TrustedExecutor::new(_state_dir.to_path_buf());
+            Some(ex.execute(&TrustedOperation::FsDelete {
+                relative_path: target_rel,
+            }))
+        }
+        _ => None,
+    };
+    let mut resp = json!({
         "ok": true,
         "decision": "ALLOW",
         "reason": "ALLOW_CAPABILITY",
@@ -535,7 +571,11 @@ fn dispatch_request(
         "peer_uid": peer.uid,
         "peer_pid": peer.pid,
         "trusted_agent": trusted_agent,
-    })
+    });
+    if let Some(r) = exec_result {
+        resp["execution"] = serde_json::to_value(r).unwrap();
+    }
+    resp
 }
 
 fn main() {
