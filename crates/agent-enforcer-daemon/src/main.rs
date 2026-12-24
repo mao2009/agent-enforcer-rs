@@ -27,6 +27,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_enforcer_audit::log::AuditLog;
@@ -71,7 +72,7 @@ pub struct TrustedIdentity {
 pub struct Daemon {
     pub policy: Policy,
     pub owner_public: Option<OwnerPublicKey>,
-    pub approvals: ApprovalLedger,
+    pub approvals: Arc<Mutex<ApprovalLedger>>,
     pub audit: AuditLog,
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
@@ -93,7 +94,7 @@ impl Daemon {
             safe_read_file(&state_dir.join("approvals.jsonl")).unwrap_or_default();
         let approval_uses =
             safe_read_file(&state_dir.join("approval-uses.jsonl")).unwrap_or_default();
-        let approvals = ApprovalLedger::from_jsonl(&approvals_tokens, &approval_uses)?;
+        let approvals = Arc::new(Mutex::new(ApprovalLedger::from_jsonl(&approvals_tokens, &approval_uses)?));
         let audit_path = state_dir.join("audit.jsonl");
         let audit = AuditLog::new(audit_path);
         // Owner-managed identity map: uid -> agent_id
@@ -303,7 +304,7 @@ fn handle_stream(
     mut stream: std::os::unix::net::UnixStream,
     policy: Policy,
     owner_public: Option<OwnerPublicKey>,
-    mut approvals: ApprovalLedger,
+    approvals: Arc<Mutex<ApprovalLedger>>,
     audit_path: PathBuf,
     state_dir: PathBuf,
     identity_map: std::collections::BTreeMap<u32, String>,
@@ -355,7 +356,7 @@ fn handle_stream(
             &trusted_agent,
             &policy,
             &owner_public,
-            &mut approvals,
+            approvals.clone(),
             &audit,
             &state_dir,
         );
@@ -374,7 +375,7 @@ fn dispatch_request(
     trusted_agent: &str,
     policy: &Policy,
     owner_public: &Option<OwnerPublicKey>,
-    approvals: &mut ApprovalLedger,
+    approvals: Arc<Mutex<ApprovalLedger>>,
     _audit: &AuditLog,
     _state_dir: &Path,
 ) -> Value {
@@ -432,11 +433,12 @@ fn dispatch_request(
             Some(_id) => {
                 if let Some(owner) = owner_public {
                     let dummy_req = make_operation_request(&req, trusted_agent);
-                    match approvals.check(&dummy_req, policy, owner, timeutil::now()) {
+                    let ledger = approvals.lock().unwrap();
+                    match ledger.check(&dummy_req, policy, owner, timeutil::now()) {
                         agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
                             // Consume single-use approval atomically.
                             // Failure to consume or persist means DENY.
-                            match approvals.make_use(&v.token, &dummy_req, policy, timeutil::now())
+                            match ledger.make_use(&v.token, &dummy_req, policy, timeutil::now())
                             {
                                 Ok(u) => {
                                     let uses_path = _state_dir.join("approval-uses.jsonl");
