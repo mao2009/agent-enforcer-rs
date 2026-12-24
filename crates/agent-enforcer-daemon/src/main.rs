@@ -232,12 +232,12 @@ fn safe_read_file(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| EnforcerError::State(format!("{}: {e}", path.display())))
 }
 
-fn make_operation_request(req: &Request, agent_id: &str) -> OperationRequest {
+fn make_operation_request(req: &Request, agent_id: &str) -> Option<OperationRequest> {
     let head = req
         .target_head_sha
         .as_ref()
         .and_then(|h| CommitSha::parse(h.clone()).ok());
-    OperationRequest {
+    Some(OperationRequest {
         schema_version: 1,
         operation: req.operation.clone(),
         actor: Actor {
@@ -256,7 +256,7 @@ fn make_operation_request(req: &Request, agent_id: &str) -> OperationRequest {
         approval_id: req.approval_id.clone(),
         nonce: None,
         metadata: Default::default(),
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -430,7 +430,12 @@ fn dispatch_request(
         match &req.approval_id {
             Some(_id) => {
                 if let Some(owner) = owner_public {
-                    let dummy_req = make_operation_request(&req, trusted_agent);
+                    let dummy_req = match make_operation_request(&req, trusted_agent) {
+                        Some(r) => r,
+                        None => {
+                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET"});
+                        }
+                    };
                     let ledger = approvals.lock().unwrap();
                     match ledger.check(&dummy_req, policy, owner, timeutil::now()) {
                         agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
