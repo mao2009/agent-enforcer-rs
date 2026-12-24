@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use agent_enforcer_daemon::identity::IdentityMap;
+
 use agent_enforcer_audit::log::AuditLog;
 use agent_enforcer_core::approval::{ApprovalLedger, OwnerPublicKey};
 use agent_enforcer_core::error::{EnforcerError, Result};
@@ -77,7 +79,7 @@ pub struct Daemon {
     pub audit: AuditLog,
     pub socket_path: PathBuf,
     pub state_dir: PathBuf,
-    pub identity_map: std::collections::BTreeMap<u32, String>,
+    pub identity_map: IdentityMap,
     pub active: Arc<AtomicUsize>,
 }
 
@@ -108,31 +110,12 @@ impl Daemon {
         let audit_path = state_dir.join("audit.jsonl");
         let audit = AuditLog::new(audit_path);
         // Owner-managed identity map: uid -> agent_id
-        let mut identity_map = std::collections::BTreeMap::new();
+        let mut identity_map = IdentityMap::new();
         if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
-            // Minimal TOML parse: lines "uid = agent_id"
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                    continue;
-                }
-                let (k, v) = line.split_once('=').ok_or_else(|| {
-                    EnforcerError::State(format!("invalid identity line: {line}"))
-                })?;
-                let uid: u32 = k.trim().parse().map_err(|_| {
-                    EnforcerError::State(format!("invalid uid in identity line: {line}"))
-                })?;
-                let agent = v.trim().trim_matches('"').to_string();
-                if agent.is_empty() {
-                    return Err(EnforcerError::State(format!(
-                        "empty agent in identity line: {line}"
-                    )));
-                }
-                identity_map.insert(uid, agent);
-            }
+            identity_map = IdentityMap::from_toml(&text).map_err(EnforcerError::State)?;
         }
         // Default: root (uid 0) maps to "owner" if declared in policy
-        if !identity_map.contains_key(&0) && policy.is_owner_agent("owner") {
+        if !identity_map.contains(&0) && policy.is_owner_agent("owner") {
             identity_map.insert(0, "owner".to_string());
         }
         Ok(Daemon {
@@ -330,7 +313,7 @@ fn handle_stream(
     approvals: Arc<Mutex<ApprovalLedger>>,
     audit_path: PathBuf,
     state_dir: PathBuf,
-    identity_map: std::collections::BTreeMap<u32, String>,
+    identity_map: IdentityMap,
 ) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
