@@ -401,8 +401,8 @@ impl ApprovalLedger {
     }
 
     pub fn replace_uses(&mut self, uses: &str) {
-        self.uses.clear();
-        self.invalid_uses.clear();
+        let mut incoming = Vec::new();
+        let mut invalid = Vec::new();
         for (line_no, line) in uses.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -410,21 +410,26 @@ impl ApprovalLedger {
             let use_rec: ApprovalUse = match serde_json::from_str(line) {
                 Ok(u) => u,
                 Err(e) => {
-                    self.invalid_uses.push(format!("line {}: {e}", line_no + 1));
+                    invalid.push(format!("line {}: {e}", line_no + 1));
                     continue;
                 }
             };
             if let Err(e) = use_rec.validate_shape() {
-                self.invalid_uses.push(format!("line {}: {e}", line_no + 1));
+                invalid.push(format!("line {}: {e}", line_no + 1));
                 continue;
             }
-            self.uses.push(use_rec);
+            incoming.push(use_rec);
         }
+        for u in incoming {
+            if !self.uses.iter().any(|e| e == &u) {
+                self.uses.push(u);
+            }
+        }
+        self.invalid_uses.extend(invalid);
     }
 
     pub fn replace_revocations(&mut self, revocations: &str) -> Result<()> {
-        // Preserve tokens; replace revocations map.
-        self.revocations.clear();
+        // Monotonic merge: never remove existing revocations.
         for (line_no, line) in revocations.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
