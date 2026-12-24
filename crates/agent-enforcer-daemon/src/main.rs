@@ -109,8 +109,8 @@ impl Daemon {
         let audit = AuditLog::new(audit_path);
         // Owner-managed identity map: uid -> agent_id
         let mut identity_map = std::collections::BTreeMap::new();
+        let mut seen_uids = std::collections::BTreeSet::new();
         if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
-            // Minimal TOML parse: lines "uid = agent_id"
             for line in text.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -126,6 +126,16 @@ impl Daemon {
                 if agent.is_empty() {
                     return Err(EnforcerError::State(format!(
                         "empty agent in identity line: {line}"
+                    )));
+                }
+                if !policy.agents.contains_key(&agent) {
+                    return Err(EnforcerError::State(format!(
+                        "unknown agent in identity map: {agent}"
+                    )));
+                }
+                if !seen_uids.insert(uid) {
+                    return Err(EnforcerError::State(format!(
+                        "duplicate uid in identity map: {uid}"
                     )));
                 }
                 identity_map.insert(uid, agent);
@@ -243,6 +253,14 @@ fn safe_read_file(path: &Path) -> Result<String> {
             path.display()
         )));
     }
+    let mode = meta.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(EnforcerError::State(format!(
+            "{} permissions too open: {:o}",
+            path.display(),
+            mode & 0o777
+        )));
+    }
     if meta.len() > 64 * 1024 * 1024 {
         return Err(EnforcerError::State(format!(
             "{} too large",
@@ -332,8 +350,14 @@ fn handle_stream(
     state_dir: PathBuf,
     identity_map: std::collections::BTreeMap<u32, String>,
 ) {
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     let peer = match get_peer_credentials(&stream) {
         Ok(p) => p,
         Err(_) => {
@@ -399,20 +423,24 @@ fn dispatch_request(
     policy: &Policy,
     owner_public: &Option<OwnerPublicKey>,
     approvals: Arc<Mutex<ApprovalLedger>>,
-    _audit: &AuditLog,
-    _state_dir: &Path,
+    audit: &AuditLog,
+    state_dir: &Path,
 ) -> Value {
+    use agent_enforcer_audit::entry::AuditDraft;
+    use agent_enforcer_core::engine::{decide, EngineContext};
+
     let req: Request = match serde_json::from_str(line.trim()) {
         Ok(r) => r,
         Err(e) => return json!({"ok": false, "error": format!("invalid request: {e}")}),
     };
+    // Strict schema check (serde deny_unknown_fields already enforces shape).
     if req.schema_version != 1 {
         return json!({"ok": false, "decision": "DENY", "reason": "DENY_UNSUPPORTED_SCHEMA"});
     }
     if req.agent_id != trusted_agent {
         return json!({"ok": false, "decision": "DENY", "reason": "DENY_IDENTITY_MISMATCH", "trusted": trusted_agent, "claimed": req.agent_id});
     }
-    let operation = &req.operation;
+    let operation = req.operation.clone();
     let known_ops = [
         "git.push",
         "git.force_push",
@@ -435,124 +463,160 @@ fn dispatch_request(
         "fs.write",
         "fs.delete",
         "exec",
-        "exec.unknown",
     ];
     if !known_ops.contains(&operation.as_str()) {
         return json!({"ok": false, "decision": "DENY", "reason": "DENY_UNKNOWN_OPERATION"});
     }
-    if policy.is_forbidden(operation) {
-        return json!({"ok": true, "decision": "DENY", "reason": "DENY_FORBIDDEN_OPERATION"});
+
+    let op_req = match make_operation_request(&req, trusted_agent) {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET", "detail": e.to_string()});
+        }
+    };
+    if let Err(e) = op_req.validate() {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_INPUT", "detail": e.to_string()});
     }
-    if policy.is_owner_only(operation) && !policy.is_owner_agent(trusted_agent) {
-        return json!({"ok": true, "decision": "DENY", "reason": "DENY_NOT_OWNER"});
-    }
-    let caps = policy.matching_capabilities(trusted_agent, operation);
-    let is_owner = policy.is_owner_agent(trusted_agent);
-    // Default-deny: an operation is allowed only when a capability covers it,
-    // or it is an owner-only operation performed by an owner agent.
-    if caps.is_empty() && !(is_owner && policy.is_owner_only(operation)) {
-        return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_CAPABILITY"});
-    }
-    // Approval check for approval-required operations
-    if policy.requires_approval(operation) {
-        match &req.approval_id {
-            Some(_id) => {
-                if let Some(owner) = owner_public {
-                    let dummy_req = match make_operation_request(&req, trusted_agent) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET", "detail": e.to_string()});
-                        }
-                    };
-                    let mut ledger = approvals.lock().unwrap_or_else(|e| e.into_inner());
-                    match ledger.check(&dummy_req, policy, owner, timeutil::now()) {
-                        agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
-                            // Consume single-use approval atomically.
-                            // Failure to consume or persist means DENY.
-                            match ledger.make_use(&v.token, &dummy_req, policy, timeutil::now()) {
-                                Ok(u) => {
-                                    let uses_path = _state_dir.join("approval-uses.jsonl");
-                                    let persist_ok =
-                                        (|| -> std::result::Result<(), std::io::Error> {
-                                            use std::io::Write;
-                                            if let Some(parent) = uses_path.parent() {
-                                                std::fs::create_dir_all(parent)?;
-                                            }
-                                            let mut line = serde_json::to_vec(&u)
-                                                .map_err(std::io::Error::other)?;
-                                            line.push(b'\n');
-                                            let mut f = std::fs::OpenOptions::new()
-                                                .create(true)
-                                                .append(true)
-                                                .open(&uses_path)?;
-                                            f.write_all(&line)?;
-                                            f.sync_all()?;
-                                            Ok(())
-                                        })();
-                                    if persist_ok.is_err() {
-                                        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_PERSIST_FAILED"});
-                                    }
-                                    ledger.record_use(u);
+
+    let now = timeutil::now();
+    let approvals_guard = approvals.lock().unwrap_or_else(|e| e.into_inner());
+    let approvals_ledger = approvals_guard.clone();
+    drop(approvals_guard);
+
+    let ctx = EngineContext {
+        policy,
+        approvals: &approvals_ledger,
+        owner: owner_public.as_ref(),
+        delegations: &[],
+        findings: &[],
+        evaluator: None,
+        now,
+    };
+    let decision = match decide(&ctx, &op_req) {
+        Ok(d) => d,
+        Err(e) => {
+            return json!({"ok": true, "decision": "DENY", "reason": "DENY_ENGINE_ERROR", "detail": e.to_string()});
+        }
+    };
+
+    let mut final_decision = decision.clone();
+    let actor_kind = policy
+        .agents
+        .get(trusted_agent)
+        .map(|a| format!("{:?}", a.kind))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Approval consumption for approval-required operations that were allowed.
+    let approval_token = req
+        .approval_id
+        .as_deref()
+        .and_then(|id| approvals_ledger.token(id).cloned());
+    if final_decision.outcome == agent_enforcer_core::decision::DecisionKind::Allow
+        && policy.requires_approval(&operation)
+    {
+        if let Some(id) = req.approval_id.as_deref() {
+            let mut ledger = approvals.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check and consume atomically.
+            match ledger.check(&op_req, policy, owner_public.as_ref().unwrap(), now) {
+                agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
+                    match ledger.make_use(&v.token, &op_req, policy, now) {
+                        Ok(u) => {
+                            let uses_path = state_dir.join("approval-uses.jsonl");
+                            let persist_ok = (|| -> std::result::Result<(), std::io::Error> {
+                                use std::io::Write;
+                                if let Some(parent) = uses_path.parent() {
+                                    std::fs::create_dir_all(parent)?;
                                 }
-                                Err(_) => {
-                                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_CONSUME_FAILED"});
-                                }
+                                let mut line =
+                                    serde_json::to_vec(&u).map_err(std::io::Error::other)?;
+                                line.push(b'\n');
+                                let mut f = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&uses_path)?;
+                                f.write_all(&line)?;
+                                f.sync_all()?;
+                                Ok(())
+                            })();
+                            if persist_ok.is_err() {
+                                final_decision =
+                                    deny_decision(&op_req, policy, "DENY_APPROVAL_PERSIST_FAILED");
+                            } else {
+                                ledger.record_use(u);
+                                // persist ledger clone back? approvals is Arc<Mutex>, already mutated
                             }
                         }
-                        _ => {
-                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_INVALID"});
+                        Err(_) => {
+                            final_decision =
+                                deny_decision(&op_req, policy, "DENY_APPROVAL_CONSUME_FAILED");
                         }
                     }
-                } else {
-                    return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_OWNER_KEY"});
+                }
+                _ => {
+                    final_decision = deny_decision(&op_req, policy, "DENY_APPROVAL_INVALID");
                 }
             }
-            None => {
-                return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_REQUIRED"});
-            }
+            let _ = id;
         }
     }
-    // Audit persistence: failure on protected ops means DENY.
-    let audit_ok = (|| -> std::result::Result<(), std::io::Error> {
-        use std::io::Write;
-        let audit_path = _audit.path();
-        if let Some(parent) = audit_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let entry = json!({
-            "event_id": format!("daemon:{}", agent_enforcer_core::canonical::sha256_hex(format!("{}:{}", trusted_agent, timeutil::now_rfc3339()).as_bytes())),
-            "agent": trusted_agent,
-            "peer_uid": peer.uid,
-            "peer_pid": peer.pid,
-            "operation": operation,
-            "decision": "ALLOW",
-            "policy_digest": policy.digest().to_string(),
-            "timestamp": timeutil::now_rfc3339(),
-        });
-        let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(audit_path)?;
-        f.write_all(&line)?;
-        f.sync_all()?;
+
+    // Audit persistence.
+    let audit_entry_result = (|| -> Result<()> {
+        let draft = AuditDraft::from_decision(
+            &final_decision,
+            &actor_kind,
+            approval_token.as_ref(),
+            "agent-enforcer-daemon",
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        audit.append(draft)?;
         Ok(())
     })();
-    if audit_ok.is_err() && policy.is_protected(operation) {
-        return json!({"ok": true, "decision": "DENY", "reason": "DENY_AUDIT_PERSIST_FAILED"});
+    if audit_entry_result.is_err()
+        && policy.is_protected(&operation)
+        && final_decision.outcome == agent_enforcer_core::decision::DecisionKind::Allow
+    {
+        final_decision = deny_decision(&op_req, policy, "DENY_AUDIT_PERSIST_FAILED");
     }
-    let _ = (trusted_agent, peer, operation);
+
+    let outcome_str = final_decision.outcome.as_str();
     json!({
         "ok": true,
-        "decision": "ALLOW",
-        "reason": "ALLOW_CAPABILITY",
-        "policy_version": policy.policy_version(),
-        "policy_digest": policy.digest().to_string(),
+        "decision": outcome_str,
+        "reason": final_decision.reason_code,
+        "policy_version": final_decision.policy_version,
+        "policy_digest": final_decision.policy_digest.to_string(),
         "peer_uid": peer.uid,
         "peer_pid": peer.pid,
         "trusted_agent": trusted_agent,
     })
+}
+
+fn deny_decision(
+    req: &OperationRequest,
+    policy: &Policy,
+    code: &str,
+) -> agent_enforcer_core::decision::Decision {
+    agent_enforcer_core::decision::Decision {
+        schema_version: agent_enforcer_core::decision::DECISION_SCHEMA_VERSION,
+        decision_id: String::new(),
+        operation: req.clone(),
+        outcome: agent_enforcer_core::decision::DecisionKind::Deny,
+        reason_code: code.to_string(),
+        reasons: vec![agent_enforcer_core::decision::ReasonRecord {
+            code: code.to_string(),
+            detail: code.to_string(),
+        }],
+        confidence: agent_enforcer_core::decision::Confidence::Confirmed,
+        policy_version: policy.policy_version(),
+        policy_digest: policy.digest(),
+        decided_at: timeutil::now_rfc3339(),
+        approval_required: None,
+        finding_ids: vec![],
+        exemption_ids: vec![],
+        advisory_only: !policy.trust.deny_by_default,
+        enforcement: agent_enforcer_core::decision::EnforcementRecord::not_attempted(),
+    }
 }
 
 fn main() {
