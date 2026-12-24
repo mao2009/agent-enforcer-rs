@@ -124,7 +124,9 @@ impl Daemon {
         let mut identity_map = IdentityMap::new();
         if let Ok(text) = safe_read_file(&state_dir.join("identities.toml")) {
             identity_map = IdentityMap::from_toml(&text).map_err(EnforcerError::State)?;
-            identity_map.validate_agents(&policy).map_err(EnforcerError::State)?;
+            identity_map
+                .validate_agents(&policy)
+                .map_err(EnforcerError::State)?;
         }
         // Default: root (uid 0) maps to "owner" if declared in policy
         if !identity_map.contains(&0) && policy.is_owner_agent("owner") {
@@ -468,6 +470,8 @@ fn dispatch_request(
         approvals_guard.replace_uses(&text);
     } else if uses_path.exists() {
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+    } else if approvals_guard.has_uses() {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_MISSING"});
     }
     if let Ok(text) = safe_read_file(&revs_path) {
         if let Err(e) = approvals_guard.replace_revocations(&text) {
@@ -475,6 +479,8 @@ fn dispatch_request(
         }
     } else if revs_path.exists() {
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+    } else if approvals_guard.has_revocations() {
+        return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_MISSING"});
     }
     let approvals_ledger = approvals_guard.clone();
     drop(approvals_guard);
@@ -523,6 +529,8 @@ fn dispatch_request(
                 ledger.replace_uses(&text);
             } else if uses_path.exists() {
                 return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+            } else if ledger.has_uses() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_MISSING"});
             }
             if let Ok(text) = safe_read_file(&revs_path) {
                 if let Err(e) = ledger.replace_revocations(&text) {
@@ -530,6 +538,8 @@ fn dispatch_request(
                 }
             } else if revs_path.exists() {
                 return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_READ_FAILED"});
+            } else if ledger.has_revocations() {
+                return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_STATE_MISSING"});
             }
             let Some(owner) = owner_public.as_ref() else {
                 return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_OWNER_KEY"});
@@ -554,6 +564,11 @@ fn dispatch_request(
                                     .open(&uses_path)?;
                                 f.write_all(&line)?;
                                 f.sync_all()?;
+                                if let Some(parent) = uses_path.parent() {
+                                    if let Ok(df) = std::fs::File::open(parent) {
+                                        let _ = df.sync_all();
+                                    }
+                                }
                                 Ok(())
                             })();
                             if persist_ok.is_err() {
@@ -599,7 +614,9 @@ fn dispatch_request(
     // Trusted typed executor: actually perform supported protected mutations only
     // when the final authorization decision is ALLOW. Unsupported operations
     // remain authorization-only and are not silently executed.
-    let exec_result = if final_decision.outcome == agent_enforcer_core::decision::DecisionKind::Allow {
+    let exec_result = if final_decision.outcome
+        == agent_enforcer_core::decision::DecisionKind::Allow
+    {
         match operation.as_str() {
             "fs.write" => {
                 let content = match &req.content {
@@ -612,7 +629,9 @@ fn dispatch_request(
                 if target_rel.is_empty() {
                     return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
                 }
-                let ex = TrustedExecutor::new(state_dir.to_path_buf());
+                let managed_root = state_dir.join("managed");
+                let _ = std::fs::create_dir_all(&managed_root);
+                let ex = TrustedExecutor::new(managed_root);
                 Some(ex.execute(&TrustedOperation::FsWrite {
                     relative_path: target_rel,
                     content,
@@ -623,7 +642,9 @@ fn dispatch_request(
                 if target_rel.is_empty() {
                     return json!({"ok": true, "decision": "DENY", "reason": "DENY_MISSING_TARGET"});
                 }
-                let ex = TrustedExecutor::new(state_dir.to_path_buf());
+                let managed_root = state_dir.join("managed");
+                let _ = std::fs::create_dir_all(&managed_root);
+                let ex = TrustedExecutor::new(managed_root);
                 Some(ex.execute(&TrustedOperation::FsDelete {
                     relative_path: target_rel,
                 }))
@@ -644,6 +665,14 @@ fn dispatch_request(
         "peer_pid": peer.pid,
         "trusted_agent": trusted_agent,
     });
+    let execution_status = if exec_result.is_some() {
+        "executed"
+    } else if matches!(operation.as_str(), "fs.write" | "fs.delete") {
+        "not_executed"
+    } else {
+        "not_applicable"
+    };
+    resp["execution_status"] = serde_json::Value::String(execution_status.to_string());
     if let Some(r) = exec_result {
         resp["execution"] = serde_json::to_value(r).unwrap();
     }

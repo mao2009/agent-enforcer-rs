@@ -39,7 +39,10 @@ impl IdentityMap {
         Ok(Self { inner: m })
     }
 
-    pub fn validate_agents(&self, policy: &agent_enforcer_core::policy::Policy) -> Result<(), String> {
+    pub fn validate_agents(
+        &self,
+        policy: &agent_enforcer_core::policy::Policy,
+    ) -> Result<(), String> {
         for agent in self.inner.values() {
             if !policy.agents.contains_key(agent) {
                 return Err(format!("unknown agent in identity map: {agent}"));

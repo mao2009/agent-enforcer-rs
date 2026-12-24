@@ -400,6 +400,14 @@ impl ApprovalLedger {
         self.uses.push(use_rec);
     }
 
+    pub fn has_uses(&self) -> bool {
+        !self.uses.is_empty()
+    }
+
+    pub fn has_revocations(&self) -> bool {
+        !self.revocations.is_empty()
+    }
+
     pub fn replace_uses(&mut self, uses: &str) {
         let mut incoming = Vec::new();
         let mut invalid = Vec::new();
