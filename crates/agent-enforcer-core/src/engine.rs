@@ -41,10 +41,7 @@ fn operation_recognized(policy: &Policy, op: &str) -> bool {
         || policy.requires_approval(op)
         || policy.is_forbidden(op)
         || COMPLETION_OPERATIONS.contains(&op)
-        || policy
-            .capabilities
-            .iter()
-            .any(|c| c.matches_operation(op))
+        || policy.capabilities.iter().any(|c| c.matches_operation(op))
 }
 
 /// Operations whose authorization must consider the evaluator gate.
