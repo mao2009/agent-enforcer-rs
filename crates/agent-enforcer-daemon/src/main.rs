@@ -91,9 +91,20 @@ impl Daemon {
             Ok(t) => Some(OwnerPublicKey::parse_hex(t.trim())?),
             Err(_) => None,
         };
-        let approvals_tokens = safe_read_file(&state_dir.join("approvals.jsonl"))?;
-        let approval_uses = safe_read_file(&state_dir.join("approval-uses.jsonl"))?;
-        let approvals = Arc::new(Mutex::new(ApprovalLedger::from_jsonl(&approvals_tokens, &approval_uses)?));
+        fn read_optional(path: &Path) -> Result<String> {
+            if !path.exists() {
+                return Ok(String::new());
+            }
+            safe_read_file(path)
+        }
+        let approvals_tokens = read_optional(&state_dir.join("approvals.jsonl"))?;
+        let approval_uses = read_optional(&state_dir.join("approval-uses.jsonl"))?;
+        let approval_revocations = read_optional(&state_dir.join("approval-revocations.jsonl"))?;
+        let approvals = Arc::new(Mutex::new(ApprovalLedger::from_jsonl_with_revocations(
+            &approvals_tokens,
+            &approval_uses,
+            &approval_revocations,
+        )?));
         let audit_path = state_dir.join("audit.jsonl");
         let audit = AuditLog::new(audit_path);
         // Owner-managed identity map: uid -> agent_id
@@ -113,7 +124,9 @@ impl Daemon {
                 })?;
                 let agent = v.trim().trim_matches('"').to_string();
                 if agent.is_empty() {
-                    return Err(EnforcerError::State(format!("empty agent in identity line: {line}")));
+                    return Err(EnforcerError::State(format!(
+                        "empty agent in identity line: {line}"
+                    )));
                 }
                 identity_map.insert(uid, agent);
             }
@@ -239,12 +252,17 @@ fn safe_read_file(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| EnforcerError::State(format!("{}: {e}", path.display())))
 }
 
-fn make_operation_request(req: &Request, agent_id: &str) -> Option<OperationRequest> {
-    let head = req
-        .target_head_sha
-        .as_ref()
-        .and_then(|h| CommitSha::parse(h.clone()).ok());
-    Some(OperationRequest {
+fn make_operation_request(
+    req: &Request,
+    agent_id: &str,
+) -> std::result::Result<OperationRequest, String> {
+    let head = match &req.target_head_sha {
+        None => None,
+        Some(h) => {
+            Some(CommitSha::parse(h.clone()).map_err(|e| format!("invalid target_head_sha: {e}"))?)
+        }
+    };
+    Ok(OperationRequest {
         schema_version: 1,
         operation: req.operation.clone(),
         actor: Actor {
@@ -429,7 +447,10 @@ fn dispatch_request(
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_NOT_OWNER"});
     }
     let caps = policy.matching_capabilities(trusted_agent, operation);
-    if policy.is_protected(operation) && caps.is_empty() {
+    let is_owner = policy.is_owner_agent(trusted_agent);
+    // Default-deny: an operation is allowed only when a capability covers it,
+    // or it is an owner-only operation performed by an owner agent.
+    if caps.is_empty() && !(is_owner && policy.is_owner_only(operation)) {
         return json!({"ok": true, "decision": "DENY", "reason": "DENY_NO_CAPABILITY"});
     }
     // Approval check for approval-required operations
@@ -438,18 +459,17 @@ fn dispatch_request(
             Some(_id) => {
                 if let Some(owner) = owner_public {
                     let dummy_req = match make_operation_request(&req, trusted_agent) {
-                        Some(r) => r,
-                        None => {
-                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET"});
+                        Ok(r) => r,
+                        Err(e) => {
+                            return json!({"ok": true, "decision": "DENY", "reason": "DENY_INVALID_TARGET", "detail": e.to_string()});
                         }
                     };
-                    let ledger = approvals.lock().unwrap();
+                    let mut ledger = approvals.lock().unwrap_or_else(|e| e.into_inner());
                     match ledger.check(&dummy_req, policy, owner, timeutil::now()) {
                         agent_enforcer_core::approval::ApprovalCheck::Valid(v) => {
                             // Consume single-use approval atomically.
                             // Failure to consume or persist means DENY.
-                            match ledger.make_use(&v.token, &dummy_req, policy, timeutil::now())
-                            {
+                            match ledger.make_use(&v.token, &dummy_req, policy, timeutil::now()) {
                                 Ok(u) => {
                                     let uses_path = _state_dir.join("approval-uses.jsonl");
                                     let persist_ok =
@@ -458,9 +478,8 @@ fn dispatch_request(
                                             if let Some(parent) = uses_path.parent() {
                                                 std::fs::create_dir_all(parent)?;
                                             }
-                                            let mut line = serde_json::to_vec(&u).map_err(|e| {
-                                                std::io::Error::other(e)
-                                            })?;
+                                            let mut line = serde_json::to_vec(&u)
+                                                .map_err(std::io::Error::other)?;
                                             line.push(b'\n');
                                             let mut f = std::fs::OpenOptions::new()
                                                 .create(true)
@@ -473,6 +492,7 @@ fn dispatch_request(
                                     if persist_ok.is_err() {
                                         return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_PERSIST_FAILED"});
                                     }
+                                    ledger.record_use(u);
                                 }
                                 Err(_) => {
                                     return json!({"ok": true, "decision": "DENY", "reason": "DENY_APPROVAL_CONSUME_FAILED"});
@@ -511,7 +531,10 @@ fn dispatch_request(
         });
         let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(audit_path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(audit_path)?;
         f.write_all(&line)?;
         f.sync_all()?;
         Ok(())
